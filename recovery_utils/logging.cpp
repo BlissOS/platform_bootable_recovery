@@ -20,8 +20,12 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <linux/magic.h>
 #include <sys/klog.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <memory>
@@ -50,6 +54,14 @@ constexpr const char* LAST_LOG_FILTER = "recovery/last_log";
 
 constexpr const char* CACHE_LOG_DIR = "/cache/recovery";
 
+// Persistent copies. /cache is tmpfs on x86 Lineout, so last_log there is lost on reboot.
+// /data/misc/recovery is the AOSP recovery-persist location; /boot/recovery is the
+// install-disk fallback when /data is not in recovery.fstab.
+constexpr const char* PERSIST_LOG_DIRS[] = {
+    "/data/misc/recovery",
+    "/boot/recovery",
+};
+
 static struct selabel_handle* logging_sehandle;
 
 void SetLoggingSehandle(selabel_handle* handle) {
@@ -57,11 +69,16 @@ void SetLoggingSehandle(selabel_handle* handle) {
 }
 
 // fopen(3)'s the given file, by mounting volumes and making parent dirs as necessary. Returns the
-// file pointer, or nullptr on error.
-static FILE* fopen_path(const std::string& path, const char* mode, const selabel_handle* sehandle) {
+// file pointer, or nullptr on error. When require_mount is false, still try to create and open the
+// path (x86 /data is often a directory on the install disk, not a recovery.fstab volume).
+static FILE* fopen_path(const std::string& path, const char* mode, const selabel_handle* sehandle,
+                        bool require_mount = true) {
   if (ensure_path_mounted(path) != 0) {
-    LOG(ERROR) << "Can't mount " << path;
-    return nullptr;
+    if (require_mount) {
+      LOG(ERROR) << "Can't mount " << path;
+      return nullptr;
+    }
+    LOG(WARNING) << "No fstab volume for " << path << "; writing if the path is available";
   }
 
   // When writing, try to create the containing directory, if necessary. Use generous permissions,
@@ -130,17 +147,7 @@ ssize_t logrotate(log_id_t id, char prio, const char* filename, const char* buf,
   return __android_log_pmsg_file_write(id, prio, name.c_str(), buf, len);
 }
 
-// Rename last_log -> last_log.1 -> last_log.2 -> ... -> last_log.$max.
-// Similarly rename last_kmsg -> last_kmsg.1 -> ... -> last_kmsg.$max.
-// Overwrite any existing last_log.$max and last_kmsg.$max.
-void rotate_logs(const char* last_log_file, const char* last_kmsg_file) {
-  // Logs should only be rotated once.
-  static bool rotated = false;
-  if (rotated) {
-    return;
-  }
-  rotated = true;
-
+static void rotate_logs_impl(const char* last_log_file, const char* last_kmsg_file) {
   for (int i = KEEP_LOG_COUNT - 1; i >= 0; --i) {
     std::string old_log = android::base::StringPrintf("%s", last_log_file);
     if (i > 0) {
@@ -157,6 +164,19 @@ void rotate_logs(const char* last_log_file, const char* last_kmsg_file) {
     std::string new_kmsg = android::base::StringPrintf("%s.%d", last_kmsg_file, i + 1);
     rename(old_kmsg.c_str(), new_kmsg.c_str());
   }
+}
+
+// Rename last_log -> last_log.1 -> last_log.2 -> ... -> last_log.$max.
+// Similarly rename last_kmsg -> last_kmsg.1 -> ... -> last_kmsg.$max.
+// Overwrite any existing last_log.$max and last_kmsg.$max.
+void rotate_logs(const char* last_log_file, const char* last_kmsg_file) {
+  // Logs should only be rotated once per cache session.
+  static bool rotated = false;
+  if (rotated) {
+    return;
+  }
+  rotated = true;
+  rotate_logs_impl(last_log_file, last_kmsg_file);
 }
 
 // Writes content to the current pmsg session.
@@ -178,14 +198,15 @@ void reset_tmplog_offset() {
   tmplog_offset = 0;
 }
 
-static void copy_log_file(const std::string& source, const std::string& destination, bool append) {
-  FILE* dest_fp = fopen_path(destination, append ? "ae" : "we", logging_sehandle);
+static void copy_log_file(const std::string& source, const std::string& destination, bool append,
+                          bool require_mount = true, bool update_tmplog_offset = true) {
+  FILE* dest_fp = fopen_path(destination, append ? "ae" : "we", logging_sehandle, require_mount);
   if (dest_fp == nullptr) {
     PLOG(ERROR) << "Can't open " << destination;
   } else {
     FILE* source_fp = fopen(source.c_str(), "re");
     if (source_fp != nullptr) {
-      if (append) {
+      if (append && update_tmplog_offset) {
         fseeko(source_fp, tmplog_offset, SEEK_SET);  // Since last write
       }
       char buf[4096];
@@ -193,12 +214,74 @@ static void copy_log_file(const std::string& source, const std::string& destinat
       while ((bytes = fread(buf, 1, sizeof(buf), source_fp)) != 0) {
         fwrite(buf, 1, bytes, dest_fp);
       }
-      if (append) {
+      if (append && update_tmplog_offset) {
         tmplog_offset = ftello(source_fp);
       }
       check_and_fclose(source_fp, source);
     }
     check_and_fclose(dest_fp, destination);
+  }
+}
+
+// /data and /boot are bind-mounted from the install disk by aaropa (fstab.android
+// $FS/data and $FS/boot), not recovery.fstab block volumes. Skip if the target
+// is still the recovery ramdisk/tmpfs.
+static bool dir_is_persistent(const char* dir) {
+  struct statfs s {};
+  std::string probe(dir);
+  const auto slash = probe.find('/', 1);
+  if (slash != std::string::npos) {
+    probe.resize(slash);
+  }
+  if (statfs(probe.c_str(), &s) != 0) {
+    return false;
+  }
+  return s.f_type != TMPFS_MAGIC && s.f_type != RAMFS_MAGIC;
+}
+
+static void chmod_persist_logs(const std::string& last_log, const std::string& last_kmsg,
+                               const std::string& last_install) {
+  chmod(last_kmsg.c_str(), 0600);
+  chown(last_kmsg.c_str(), AID_SYSTEM, AID_SYSTEM);
+  chmod(last_log.c_str(), 0640);
+  chmod(last_install.c_str(), 0644);
+  chown(last_install.c_str(), AID_SYSTEM, AID_SYSTEM);
+}
+
+// Write last_log / last_kmsg / last_install where they survive reboot.
+static void persist_logs() {
+  static bool persist_rotated = false;
+  bool wrote = false;
+
+  for (const char* dir : PERSIST_LOG_DIRS) {
+    const std::string last_log = std::string(dir) + "/last_log";
+    const std::string last_kmsg = std::string(dir) + "/last_kmsg";
+    const std::string last_install = std::string(dir) + "/last_install";
+
+    ensure_path_mounted(dir);
+    if (!dir_is_persistent(dir)) {
+      LOG(WARNING) << "Skipping persist dir " << dir << " (tmpfs/ramdisk)";
+      continue;
+    }
+    if (mkdir_recursively(last_log, 0770, true, logging_sehandle) != 0 && access(dir, W_OK) != 0) {
+      PLOG(WARNING) << "Cannot persist recovery logs to " << dir;
+      continue;
+    }
+
+    if (!persist_rotated) {
+      rotate_logs_impl(last_log.c_str(), last_kmsg.c_str());
+    }
+    copy_log_file(Paths::Get().temporary_log_file(), last_log, false, false, false);
+    copy_log_file(Paths::Get().temporary_install_file(), last_install, false, false, false);
+    save_kernel_log(last_kmsg.c_str());
+    chmod_persist_logs(last_log, last_kmsg, last_install);
+    LOG(INFO) << "Persisted recovery logs to " << dir;
+    wrote = true;
+  }
+
+  persist_rotated = true;
+  if (wrote) {
+    sync();
   }
 }
 
@@ -213,6 +296,9 @@ void copy_logs(bool save_current_log) {
   // Always write to pmsg, this allows the OTA logs to be caught in `logcat -L`.
   copy_log_file_to_pmsg(Paths::Get().temporary_log_file(), LAST_LOG_FILE);
   copy_log_file_to_pmsg(Paths::Get().temporary_install_file(), LAST_INSTALL_FILE);
+
+  // Persist before /cache: tmpfs /cache is discarded on reboot.
+  persist_logs();
 
   // We can do nothing for now if there's no /cache partition.
   if (!HasCache()) {

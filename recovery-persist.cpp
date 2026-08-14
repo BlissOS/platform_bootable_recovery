@@ -189,8 +189,11 @@ int main(int argc, char **argv) {
         ssize_t read{};
         while ((read = getline(&line, &len, fp)) != -1) {
             if (strstr(line, " /cache ")) {
-                has_cache = true;
-                break;
+                // tmpfs /cache does not keep last_log across reboot (x86 Lineout).
+                if (strstr(line, " tmpfs ") == nullptr) {
+                    has_cache = true;
+                    break;
+                }
             }
         }
         free(line);

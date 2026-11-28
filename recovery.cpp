@@ -16,9 +16,12 @@
 
 #include "recovery.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <getopt.h>
+#include <ifaddrs.h>
 #include <linux/input.h>
+#include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -461,6 +464,57 @@ static void choose_recovery_file(Device* device) {
   }
 }
 
+// Tell developers where to connect once adbd is listening on TCP. DHCP may still be running,
+// so wait a few seconds for an address; if none shows up, print why the link isn't usable.
+static void print_adb_network_info(RecoveryUI* ui) {
+  std::string port = android::base::GetProperty("service.adb.tcp.port", "");
+  if (port.empty() || port == "0") {
+    ui->Print("ADB over network is off (service.adb.tcp.port is not set): use USB.\n");
+    return;
+  }
+
+  for (int attempt = 0; attempt < 5; attempt++) {
+    struct ifaddrs* ifaddr;
+    if (getifaddrs(&ifaddr) == -1) {
+      PLOG(ERROR) << "Failed to get interface addresses";
+      return;
+    }
+    std::unique_ptr<struct ifaddrs, decltype(&freeifaddrs)> guard{ ifaddr, freeifaddrs };
+
+    bool found = false;
+    for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+      if (ifa->ifa_addr == nullptr || ifa->ifa_addr->sa_family != AF_INET ||
+          (ifa->ifa_flags & IFF_LOOPBACK)) {
+        continue;
+      }
+      char addr[INET_ADDRSTRLEN];
+      inet_ntop(AF_INET, &reinterpret_cast<struct sockaddr_in*>(ifa->ifa_addr)->sin_addr, addr,
+                sizeof(addr));
+      ui->Print("ADB over network: adb connect %s:%s (%s)\n", addr, port.c_str(), ifa->ifa_name);
+      found = true;
+    }
+    if (found) return;
+
+    if (attempt == 4) {
+      ui->Print("ADB over network: no IPv4 address yet (port %s)\n", port.c_str());
+      for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (ifa->ifa_addr == nullptr || ifa->ifa_addr->sa_family != AF_PACKET ||
+            (ifa->ifa_flags & IFF_LOOPBACK)) {
+          continue;
+        }
+        std::string gw =
+            android::base::GetProperty(std::string("vendor.net.") + ifa->ifa_name + ".gw", "");
+        ui->Print("  %s: %s, %s, DHCP gateway %s\n", ifa->ifa_name,
+                  (ifa->ifa_flags & IFF_UP) ? "up" : "down",
+                  (ifa->ifa_flags & IFF_RUNNING) ? "link" : "no link",
+                  gw.empty() ? "none" : gw.c_str());
+      }
+      return;
+    }
+    sleep(1);
+  }
+}
+
 static void run_graphics_test(RecoveryUI* ui) {
   // Switch to graphics screen.
   ui->ShowText(false);
@@ -726,6 +780,7 @@ change_menu:
         device->RemoveMenuItemForAction(Device::ENABLE_ADB);
         device->GoHome();
         ui->Print("Enabled ADB.\n");
+        print_adb_network_info(ui);
         break;
 
       case Device::SWAP_SLOT:
